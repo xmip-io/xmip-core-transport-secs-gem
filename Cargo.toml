@@ -3,7 +3,7 @@ name = "xmip-core-transport-secs-gem"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-secs-gem"
+repository = "https://github.com/xmip-io/xmip-core-transport-secs-gem"
 description = "SECS/GEM transport: HSMS over TCP with select, linktest and separate, SECS-II items encoded and decoded, each data message a Stream addressed by stream and function — the semiconductor equipment interface. A xmip-core-transport technology."
 publish.workspace = true
 
