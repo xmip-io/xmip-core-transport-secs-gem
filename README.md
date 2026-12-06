@@ -1,12 +1,12 @@
 # xmip-core-transport-secs-gem
 
-SECS/GEM transport: HSMS over TCP with select, linktest and separate, SECS-II items encoded and decoded, each data message a Stream addressed by stream and function — the semiconductor equipment interface. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+SECS/GEM transport (SEMI Equipment Communications Standard and Generic Equipment Model), how semiconductor equipment talks to the factory host: SECS-II messages (SEMI E5) over High-Speed SECS Message Services (HSMS, SEMI E37) on TCP, conventionally port 5000. Each data message is one Stream, addressed by stream and function — S1F13 establishes communication, S6F11 reports an event, S2F41 sends a remote command — with a wait bit that says a reply is expected under the next function up. A Receive Location is the passive side: it listens, accepts each equipment's select and hands each data message up. A Send Location is the active side: it connects and selects, then sends each message as the stream and function its target names. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Receive Location keeps its listener, bound as its transport is opened (`Configured::listening`; on its first receive until 2026-11-16): a peer that connects between two receives is queued and taken by the next, where until 2026-09-27 each receive bound a listener of its own and a peer between receives was refused.
+## Sessions and the target
 
-A selected HSMS session is meant to persist, and both ends keep it. A Send Location connects and selects once per equipment (`transport::Pool`), sends message after message on the session, and separates when the session is let go; a Receive Location keeps its equipment's sessions beside the listener (`transport::serving::Serving`, `src/peer.rs`), the select the first turn on each, a linktest one of its own, and every data message one receive's turn, from whichever equipment sends first. Until 2026-10-21 every send connected, selected and separated of its own, and a receive read one session's messages until it separated.
+A selected HSMS session is meant to persist, and both ends keep it. A Send Location connects and selects once per equipment (`transport::Pool`), sends message after message on the session, and separates when the session is let go. A Receive Location keeps its listener, bound as its transport is opened (`Configured::listening`), and its equipment's sessions beside it (`transport::serving::Serving`, `src/peer.rs`): the select the first turn on each, a linktest one of its own, and every data message one receive's turn, from whichever equipment sends first.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls, and its query is decoded there. Until 2026-09-28 this technology split the query off itself, without percent-decoding it.
+A target is `secs-gem://host:5000?stream=6&function=11&wait=1`, S6F11 without a query, or a bare `host:port`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), its query decoded there. The origin URI carries what the header knew: `secs-gem://peer?session=1&stream=6&function=11`. `item` reads and writes the SECS-II bodies.
 
 ## Acknowledgement
 
@@ -24,9 +24,21 @@ acceptance is at-most-once there. Each message arrives whole, one a receive.
 A send that is answered `SxF0` fails as retryable; one answered a single
 non-zero acknowledge code fails as permanent; the session is kept either way.
 
+## Security
+
+- **The wire.** In the clear on receive and on send. A Receive Location listens without the node's guard, Xmip's mutual TLS (Transport Layer Security), which the tcp technology's Receive Location takes.
+- **What it presents.** Nothing. A Location naming a secret is refused as its node starts.
+- **Not spoken yet.** Nothing in HSMS's standard, which defines no protection; the node's guard on the listener is not taken yet (open problem 278).
+
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `session`, `wait` and `timeout`, and `SCHEMES`, `secs-gem`. The session id `session` defaults to, `ANY_SESSION`, is there too, and the code reads it from there, where it was `connection`'s until then. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a SECS/GEM Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `secs-gem`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The session id `session` defaults to, `ANY_SESSION`, is declared there too, and the code reads it from there.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `session` | send | `0xffff` | the session id, the device id, a select is made under |
+| `wait` | send | optional | whether a send sets the wait bit and takes the reply |
+| `timeout` | both | optional | how long a stalled or silent peer is waited on |
 
 ## Verification
 
