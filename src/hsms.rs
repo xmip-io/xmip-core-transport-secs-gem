@@ -10,9 +10,10 @@
 
 use std::io::{Read, Write};
 
-use net::MAX_BODY;
-use net::ceiling;
-use transport::error::{Result, classify, protocol_error};
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
+use net::{MAX_BODY, ceiling, read};
+use transport::error::{Result, TransportError, classify, protocol_error};
 
 /// The header, always.
 pub const HEADER_LEN: usize = 10;
@@ -32,12 +33,11 @@ pub enum SType {
     SeparateReq,
 }
 
-impl SType {
-    /// From the byte on the wire.
-    ///
-    /// # Errors
-    /// A session type E37 does not define.
-    pub fn from_byte(byte: u8) -> Result<Self> {
+/// From the byte on the wire; a session type E37 does not define is refused.
+impl TryFrom<u8> for SType {
+    type Error = TransportError;
+
+    fn try_from(byte: u8) -> Result<Self> {
         Ok(match byte {
             0 => Self::Data,
             1 => Self::SelectReq,
@@ -51,20 +51,21 @@ impl SType {
             other => return Err(protocol_error(format!("session type {other} is not HSMS"))),
         })
     }
+}
 
-    /// The byte on the wire.
-    #[must_use]
-    pub const fn byte(self) -> u8 {
-        match self {
-            Self::Data => 0,
-            Self::SelectReq => 1,
-            Self::SelectRsp => 2,
-            Self::DeselectReq => 3,
-            Self::DeselectRsp => 4,
-            Self::LinktestReq => 5,
-            Self::LinktestRsp => 6,
-            Self::RejectReq => 7,
-            Self::SeparateReq => 9,
+/// The byte on the wire.
+impl From<SType> for u8 {
+    fn from(stype: SType) -> Self {
+        match stype {
+            SType::Data => 0,
+            SType::SelectReq => 1,
+            SType::SelectRsp => 2,
+            SType::DeselectReq => 3,
+            SType::DeselectRsp => 4,
+            SType::LinktestReq => 5,
+            SType::LinktestRsp => 6,
+            SType::RejectReq => 7,
+            SType::SeparateReq => 9,
         }
     }
 }
@@ -115,13 +116,48 @@ impl Header {
 
     /// The header for the reply to this primary: the next function up, the
     /// wait bit clear, the same system bytes.
+    ///
+    /// # Errors
+    /// Where the primary is function 255, which has no function above it.
+    pub fn reply(self) -> Result<Self> {
+        let function = self.function.checked_add(1).ok_or_else(|| {
+            protocol_error(format!(
+                "S{}F{} has no function above it to reply under",
+                self.stream, self.function
+            ))
+        })?;
+        Ok(Self {
+            wait: false,
+            function,
+            ..self
+        })
+    }
+
+    /// The header aborting the transaction this primary opened: `SxF0`, the
+    /// wait bit clear, the same system bytes — SEMI E5's answer from a
+    /// receiver that will not complete it.
     #[must_use]
-    pub const fn reply(self) -> Self {
+    pub const fn abort(self) -> Self {
         Self {
             wait: false,
-            function: self.function + 1,
+            function: 0,
             ..self
         }
+    }
+
+    /// The ten bytes, read off `cursor`.
+    fn read(cursor: &mut Cursor<'_>) -> Result<Self> {
+        let session_id = cursor.u16_be()?;
+        let stream = cursor.byte()?;
+        Ok(Self {
+            session_id,
+            stream: stream & 0x7F,
+            wait: stream & 0x80 != 0,
+            function: cursor.byte()?,
+            ptype: cursor.byte()?,
+            stype: SType::try_from(cursor.byte()?)?,
+            system: cursor.u32_be()?,
+        })
     }
 }
 
@@ -132,30 +168,40 @@ pub struct Message {
     pub body: Vec<u8>,
 }
 
-/// `message` as bytes on the wire, length prefix included.
-#[must_use]
-pub fn encode(message: &Message) -> Vec<u8> {
-    let header = &message.header;
-    let length = u32::try_from(HEADER_LEN + message.body.len()).unwrap_or(u32::MAX);
-    let mut out = Vec::with_capacity(4 + HEADER_LEN + message.body.len());
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(&header.session_id.to_be_bytes());
-    out.push(header.stream | if header.wait { 0x80 } else { 0 });
-    out.push(header.function);
-    out.push(header.ptype);
-    out.push(header.stype.byte());
-    out.extend_from_slice(&header.system.to_be_bytes());
-    out.extend_from_slice(&message.body);
-    out
-}
-
-/// Write one message.
+/// The message `header` and `body` make, as bytes on the wire, length
+/// prefix included.
 ///
 /// # Errors
-/// Where the peer went away.
-pub fn write_message(writer: &mut impl Write, message: &Message) -> Result<()> {
+/// Where the header and `body` are more bytes than the four-byte length
+/// holds.
+pub fn encode(header: &Header, body: &[u8]) -> Result<Vec<u8>> {
+    let whole = HEADER_LEN + body.len();
+    let length = u32::try_from(whole).map_err(|_| {
+        TransportError::permanent(format!(
+            "{whole} bytes is over the {} an HSMS length holds",
+            u32::MAX
+        ))
+    })?;
+    let mut out = Vec::with_capacity(4 + whole);
+    out.u32_be(length)
+        .u16_be(header.session_id)
+        .byte(header.stream | if header.wait { 0x80 } else { 0 })
+        .byte(header.function)
+        .byte(header.ptype)
+        .byte(header.stype.into())
+        .u32_be(header.system)
+        .bytes(body);
+    Ok(out)
+}
+
+/// Write the message `header` and `body` make.
+///
+/// # Errors
+/// Where `body` is more than its length holds ([`encode`]), or the peer
+/// went away.
+pub fn write_message(writer: &mut impl Write, header: &Header, body: &[u8]) -> Result<()> {
     writer
-        .write_all(&encode(message))
+        .write_all(&encode(header, body)?)
         .map_err(|e| classify("writing an HSMS message", &e))?;
     writer
         .flush()
@@ -168,37 +214,22 @@ pub fn write_message(writer: &mut impl Write, message: &Message) -> Result<()> {
 /// A length shorter than the header or over `net::MAX_BODY`, a session type
 /// E37 does not define, or a connection that closes mid-message.
 pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>> {
-    let mut length = [0u8; 4];
-    let first = reader
-        .read(&mut length[..1])
-        .map_err(|e| classify("reading an HSMS length", &e))?;
-    if first == 0 {
+    let Some(length) = read::header::<4>(reader, "an HSMS length")? else {
         return Ok(None);
-    }
-    reader
-        .read_exact(&mut length[1..])
-        .map_err(|e| classify("reading an HSMS length", &e))?;
+    };
+    // Past `usize` only where `usize` is narrower than the length, and
+    // refused there by the ceiling.
     let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
     if length < HEADER_LEN {
         return Err(protocol_error("an HSMS message shorter than its header"));
     }
     ceiling::within(length, MAX_BODY, "Xmip reads in one message")?;
-    let mut bytes = vec![0u8; length];
-    reader
-        .read_exact(&mut bytes)
-        .map_err(|e| classify("reading an HSMS message", &e))?;
-    let header = Header {
-        session_id: u16::from_be_bytes([bytes[0], bytes[1]]),
-        stream: bytes[2] & 0x7F,
-        wait: bytes[2] & 0x80 != 0,
-        function: bytes[3],
-        ptype: bytes[4],
-        stype: SType::from_byte(bytes[5])?,
-        system: u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
-    };
+    let mut bytes = read::exact(reader, length, "an HSMS message")?;
+    let header = Header::read(&mut Cursor::new(&bytes))?;
+    bytes.drain(..HEADER_LEN);
     Ok(Some(Message {
         header,
-        body: bytes[HEADER_LEN..].to_vec(),
+        body: bytes,
     }))
 }
 
@@ -212,7 +243,7 @@ mod tests {
             header: Header::data(1, 6, 11, true, 0x0102_0304),
             body: vec![0x01, 0x00],
         };
-        let bytes = encode(&primary);
+        let bytes = encode(&primary.header, &primary.body).expect("encoded");
         assert_eq!(
             bytes,
             [0, 0, 0, 12, 0, 1, 0x86, 11, 0, 0, 1, 2, 3, 4, 0x01, 0x00]
@@ -221,17 +252,22 @@ mod tests {
             .expect("read")
             .expect("one");
         assert_eq!(back, primary);
-        let reply = primary.header.reply();
+        let reply = primary.header.reply().expect("the next function up");
         assert_eq!(
             (reply.function, reply.wait, reply.system),
             (12, false, 0x0102_0304)
+        );
+        let abort = primary.header.abort();
+        assert_eq!(
+            (abort.stream, abort.function, abort.wait, abort.system),
+            (6, 0, false, 0x0102_0304)
         );
         let select = Message {
             header: Header::control(0xFFFF, SType::SelectReq, 0, 7),
             body: Vec::new(),
         };
         let mut wire = Vec::new();
-        write_message(&mut wire, &select).expect("write");
+        write_message(&mut wire, &select.header, &select.body).expect("write");
         assert_eq!(&wire[..4], &[0, 0, 0, 10]);
         assert_eq!(wire[9], 1, "select.req");
         let back = read_message(&mut wire.as_slice())
@@ -240,7 +276,7 @@ mod tests {
         assert_eq!(back, select);
         assert!(read_message(&mut &b""[..]).expect("closed").is_none());
         for stype in [SType::Data, SType::LinktestRsp, SType::SeparateReq] {
-            assert_eq!(SType::from_byte(stype.byte()).expect("byte"), stype);
+            assert_eq!(SType::try_from(u8::from(stype)).expect("byte"), stype);
         }
     }
 
@@ -250,16 +286,16 @@ mod tests {
             read_message(&mut &[0u8, 0, 0, 4, 1, 2, 3, 4][..]).is_err(),
             "short"
         );
-        assert!(
-            read_message(&mut &[1u8, 0, 0, 0][..]).is_err(),
-            "16 MiB and more"
-        );
+        let over = read_message(&mut &[4u8, 0, 0, 1][..]).expect_err("over 64 MiB");
+        assert!(over.message.contains("Xmip reads in one message"), "{over}");
         assert!(read_message(&mut &[0u8, 0, 0, 10, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0][..]).is_err());
         assert!(
             read_message(&mut &[0u8, 0, 0, 10, 0, 1][..]).is_err(),
             "cut off"
         );
-        assert!(SType::from_byte(8).is_err());
+        assert!(SType::try_from(8).is_err());
         assert!(!read_message(&mut &[0u8, 0][..]).expect_err("cut").retryable);
+        let last = Header::data(1, 1, 255, true, 1);
+        assert!(!last.reply().expect_err("no function above").retryable);
     }
 }

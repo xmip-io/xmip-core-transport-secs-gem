@@ -109,7 +109,7 @@ pub const AT_MOST_ONCE: &str = "a SECS-II message without the wait bit expects n
                                 equipment is never told how the receive cycle ended";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SecsGemTransport {
     bind: String,
     session_id: u16,
@@ -185,7 +185,8 @@ impl SecsGemTransport {
     /// or `host:port` for S6F11.
     ///
     /// # Errors
-    /// A stream, function or wait in the query that is not a number.
+    /// A stream, function or wait in the query that is not a number, or a
+    /// stream over the 127 its seven bits hold.
     pub fn resolve(&self, target: &str) -> Result<(String, u8, u8, bool)> {
         let Some(named) = Target::under(Self::SCHEMES, target) else {
             return Ok((target.to_string(), 6, 11, self.wait));
@@ -196,6 +197,11 @@ impl SecsGemTransport {
                 .parse()
                 .map_err(|_| protocol_error(format!("{key}={value:?} is not a number")))?;
             match key.as_str() {
+                "stream" if number > 0x7F => {
+                    return Err(protocol_error(format!(
+                        "stream={number} is over the 127 a stream's seven bits hold"
+                    )));
+                }
                 "stream" => stream = number,
                 "function" => function = number,
                 "wait" => wait = number != 0,
@@ -258,16 +264,16 @@ impl Transport for SecsGemTransport {
             || Ok(Host(self.connect(&address)?)),
             |host| host.0.send_data(stream, function, wait, bytes),
         )?;
-        match reply {
-            Some(reply) if reply.header.function == 0 => Err(TransportError::retryable(format!(
+        let answered = reply
+            .as_ref()
+            .map(|reply| (reply.header.function, reply.body.as_slice()));
+        match answered {
+            Some((0, _)) => Err(TransportError::retryable(format!(
                 "the equipment aborted S{stream}F{function} with S{stream}F0"
             ))),
-            Some(reply) if matches!(reply.body[..], [0x21, 0x01, code] if code != 0) => {
-                Err(TransportError::permanent(format!(
-                    "the equipment did not accept S{stream}F{function}: code {}",
-                    reply.body[2]
-                )))
-            }
+            Some((_, &[0x21, 0x01, code @ 1..=u8::MAX])) => Err(TransportError::permanent(
+                format!("the equipment did not accept S{stream}F{function}: code {code}"),
+            )),
             _ => Ok(()),
         }
     }
@@ -287,9 +293,13 @@ impl Pooled for Host {
     }
 }
 
+/// The session's own end, not a guard: nothing dismisses it, and a pooled
+/// session is separated whenever it is let go.
 #[cfg(feature = "default")]
 impl Drop for Host {
     fn drop(&mut self) {
+        // A destructor never fails: an equipment already gone has no
+        // session left to separate, and nothing waits on the answer.
         drop(self.0.separating());
     }
 }
@@ -322,7 +332,7 @@ impl Configured for SecsGemTransport {
         self
     }
 
-    /// Each callers turn on a Receive Location counted on clock.
+    /// Each caller's turn on a Receive Location counted on clock.
     fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
         self.receiving = self.receiving.timed_by(clock);
         self
@@ -462,7 +472,8 @@ mod tests {
         let body = item::encode(&Item::List(vec![
             Item::U4(vec![1]),
             Item::Ascii("A".into()),
-        ]));
+        ]))
+        .expect("encoded");
         let sent = body.clone();
         let host = std::thread::spawn(move || {
             node().with_session(3).send(&address, &sent)?;
@@ -644,12 +655,13 @@ mod tests {
                 .3
         );
         assert!(node().resolve("secs-gem://tool?stream=x").is_err());
+        assert!(node().resolve("secs-gem://tool?stream=128").is_err());
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address").to_string();
         let far_end = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut select = [0u8; 14];
-            let _ = std::io::Read::read(&mut stream, &mut select);
+            let mut select = [0u8; 4 + hsms::HEADER_LEN];
+            std::io::Read::read_exact(&mut stream, &mut select).expect("the select");
             std::io::Write::write_all(&mut stream, b"220 mail.example ESMTP\r\n").expect("w");
             std::thread::sleep(Duration::from_millis(200));
         });

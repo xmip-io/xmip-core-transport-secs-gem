@@ -7,7 +7,8 @@
 //! Numbers are big-endian; an item of a numeric format holds as many values
 //! as its length divides into. A message body is one item, usually a list.
 
-use transport::error::{Result, protocol_error};
+use codec::cursor::Cursor;
+use transport::error::{Result, TransportError, protocol_error};
 
 /// One item, and by recursion the whole body.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,54 +44,66 @@ const U1: u8 = 0o51;
 const U2: u8 = 0o52;
 const U4: u8 = 0o54;
 
+/// The most an item's three length bytes hold: bytes, or a list's elements.
+const MOST: u32 = 0x00FF_FFFF;
+
 /// `item` as bytes on the wire.
-#[must_use]
-pub fn encode(item: &Item) -> Vec<u8> {
+///
+/// # Errors
+/// Where an item, or a list's count of elements, is more than its three
+/// length bytes hold.
+pub fn encode(item: &Item) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    encode_into(item, &mut out);
-    out
+    encode_into(item, &mut out)?;
+    Ok(out)
 }
 
-fn encode_into(item: &Item, out: &mut Vec<u8>) {
+fn encode_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
     match item {
         Item::List(items) => {
-            head(LIST, items.len(), out);
+            head(LIST, items.len(), out)?;
             for element in items {
-                encode_into(element, out);
+                encode_into(element, out)?;
             }
+            Ok(())
         }
         Item::Ascii(text) => value(ASCII, text.as_bytes(), out),
         Item::Binary(bytes) => value(BINARY, bytes, out),
         Item::U1(bytes) => value(U1, bytes, out),
         Item::Boolean(flags) => {
             let bytes: Vec<u8> = flags.iter().map(|flag| u8::from(*flag)).collect();
-            value(BOOLEAN, &bytes, out);
+            value(BOOLEAN, &bytes, out)
         }
-        Item::I1(v) => numbers(I1, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::I2(v) => numbers(I2, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::I4(v) => numbers(I4, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::I8(v) => numbers(I8, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::U2(v) => numbers(U2, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::U4(v) => numbers(U4, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::U8(v) => numbers(U8, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::F4(v) => numbers(F4, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
-        Item::F8(v) => numbers(F8, v.iter().map(|n| n.to_be_bytes().to_vec()), out),
+        Item::I1(v) => numbers(I1, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::I2(v) => numbers(I2, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::I4(v) => numbers(I4, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::I8(v) => numbers(I8, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::U2(v) => numbers(U2, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::U4(v) => numbers(U4, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::U8(v) => numbers(U8, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::F4(v) => numbers(F4, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::F8(v) => numbers(F8, v.iter().flat_map(|n| n.to_be_bytes()), out),
     }
 }
 
-fn numbers(format: u8, values: impl Iterator<Item = Vec<u8>>, out: &mut Vec<u8>) {
-    let bytes: Vec<u8> = values.flatten().collect();
-    value(format, &bytes, out);
+fn numbers(format: u8, values: impl Iterator<Item = u8>, out: &mut Vec<u8>) -> Result<()> {
+    let bytes: Vec<u8> = values.collect();
+    value(format, &bytes, out)
 }
 
-fn value(format: u8, bytes: &[u8], out: &mut Vec<u8>) {
-    head(format, bytes.len(), out);
+fn value(format: u8, bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    head(format, bytes.len(), out)?;
     out.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// The format byte and as few length bytes as `length` needs.
-fn head(format: u8, length: usize, out: &mut Vec<u8>) {
-    let length = u32::try_from(length).unwrap_or(0x00FF_FFFF) & 0x00FF_FFFF;
+fn head(format: u8, length: usize, out: &mut Vec<u8>) -> Result<()> {
+    let Ok(length @ ..=MOST) = u32::try_from(length) else {
+        return Err(TransportError::permanent(format!(
+            "an item of {length} is over the {MOST} its three length bytes hold"
+        )));
+    };
     let bytes = length.to_be_bytes();
     let count: u8 = if length > 0xFFFF {
         3
@@ -101,6 +114,7 @@ fn head(format: u8, length: usize, out: &mut Vec<u8>) {
     };
     out.push((format << 2) | count);
     out.extend_from_slice(&bytes[4 - usize::from(count)..]);
+    Ok(())
 }
 
 /// The one item `bytes` holds, all of them.
@@ -109,48 +123,45 @@ fn head(format: u8, length: usize, out: &mut Vec<u8>) {
 /// A format code E5 does not define, a length past the end, a numeric item
 /// whose length is not a whole number of values, or bytes left over.
 pub fn decode(bytes: &[u8]) -> Result<Item> {
-    let mut at = 0;
-    let item = decode_at(bytes, &mut at, 0)?;
-    if at != bytes.len() {
+    let mut cursor = Cursor::new(bytes);
+    let item = decode_at(&mut cursor, 0)?;
+    if !cursor.is_empty() {
         return Err(protocol_error("bytes after the item"));
     }
     Ok(item)
 }
 
-fn decode_at(bytes: &[u8], at: &mut usize, depth: usize) -> Result<Item> {
-    codec::depth::within(depth, "a SECS-II item").map_err(|deep| protocol_error(deep.message))?;
-    let format_byte = *bytes
-        .get(*at)
-        .ok_or_else(|| protocol_error("an item cut off at its format byte"))?;
+fn decode_at(cursor: &mut Cursor<'_>, depth: usize) -> Result<Item> {
+    codec::depth::within(depth, "a SECS-II item")?;
+    let format_byte = cursor
+        .byte()
+        .map_err(|_| protocol_error("an item cut off at its format byte"))?;
     let count = usize::from(format_byte & 0b11);
     if count == 0 {
         return Err(protocol_error("a format byte with no length bytes"));
     }
-    let length_bytes = bytes
-        .get(*at + 1..*at + 1 + count)
-        .ok_or_else(|| protocol_error("an item cut off in its length"))?;
-    let length = length_bytes
+    let length = cursor
+        .take(count)
+        .map_err(|_| protocol_error("an item cut off in its length"))?
         .iter()
         .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
-    *at += 1 + count;
     let format = format_byte >> 2;
     if format == LIST {
         let mut items = Vec::with_capacity(length.min(1024));
         for _ in 0..length {
-            items.push(decode_at(bytes, at, depth + 1)?);
+            items.push(decode_at(cursor, depth + 1)?);
         }
         return Ok(Item::List(items));
     }
-    let data = bytes
-        .get(*at..*at + length)
-        .ok_or_else(|| protocol_error("an item longer than what follows"))?;
-    *at += length;
+    let data = cursor
+        .take(length)
+        .map_err(|_| protocol_error("an item longer than what follows"))?;
     let item = match format {
         ASCII => Item::Ascii(String::from_utf8_lossy(data).into_owned()),
         BINARY => Item::Binary(data.to_vec()),
         BOOLEAN => Item::Boolean(data.iter().map(|byte| *byte != 0).collect()),
         U1 => Item::U1(data.to_vec()),
-        I1 => Item::I1(data.iter().map(|byte| i8::from_be_bytes([*byte])).collect()),
+        I1 => Item::I1(data.iter().copied().map(u8::cast_signed).collect()),
         I2 => Item::I2(split::<2>(data)?.map(i16::from_be_bytes).collect()),
         I4 => Item::I4(split::<4>(data)?.map(i32::from_be_bytes).collect()),
         I8 => Item::I8(split::<8>(data)?.map(i64::from_be_bytes).collect()),
@@ -204,16 +215,27 @@ mod tests {
                 Item::List(Vec::new()),
             ])]),
         ]);
-        let bytes = encode(&body);
+        let bytes = encode(&body).expect("encoded");
         assert_eq!(&bytes[..2], &[1, 2], "a list of two");
         assert_eq!(&bytes[2..8], &[0o54 << 2 | 1, 4, 0, 0, 0, 1], "U4 1");
         assert_eq!(decode(&bytes).expect("decode"), body);
         let long = Item::Binary(vec![7u8; 70_000]);
-        let bytes = encode(&long);
+        let bytes = encode(&long).expect("encoded");
         assert_eq!(&bytes[..4], &[0o10 << 2 | 3, 0x01, 0x11, 0x70]);
         assert_eq!(decode(&bytes).expect("three length bytes"), long);
-        let mid = encode(&Item::Ascii("x".repeat(300)));
+        let mid = encode(&Item::Ascii("x".repeat(300))).expect("encoded");
         assert_eq!(&mid[..3], &[0o20 << 2 | 2, 0x01, 0x2C]);
+    }
+
+    #[test]
+    fn an_item_its_three_length_bytes_cannot_hold_is_refused_not_cut() {
+        // Until 2026-12-09 its length was masked to three bytes: one of
+        // 16 MiB was written with a length of 0 and its bytes after it.
+        let full = usize::try_from(MOST).expect("three bytes fit");
+        assert!(encode(&Item::Binary(vec![0; full])).is_ok());
+        let refused = encode(&Item::Binary(vec![0; full + 1])).expect_err("over");
+        assert!(!refused.retryable);
+        assert!(refused.message.contains("three length bytes"), "{refused}");
     }
 
     #[test]
