@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 // A wire parser: what an equipment sends is counted and indexed checked.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as SECS-II messages over HSMS. One data message is
 //! one Stream: the stream and function that address it travel in the
