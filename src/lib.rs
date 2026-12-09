@@ -402,12 +402,12 @@ mod tests {
 
     #[test]
     fn secs_gem_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::{Applies, Given};
-        assert_eq!(SecsGemTransport::SETTINGS.problems(), Vec::<String>::new());
+        use xcore::settings::{Applies, Given, given};
+        SecsGemTransport::SETTINGS.assert_sound();
         let given = [
             ("session".to_string(), Given::Integer(7)),
             ("wait".to_string(), Given::Boolean(true)),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
+            given("timeout", "2s"),
         ];
         let built = SecsGemTransport::open("0.0.0.0:0", Applies::Send, &given).expect("sent");
         assert_eq!(built.session_id, 7);
