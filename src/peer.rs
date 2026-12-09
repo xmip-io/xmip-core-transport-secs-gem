@@ -87,7 +87,7 @@ impl Peer {
         let peer = self.connection.peer();
         let origin = self.connection.origin(&header);
         Ok(Turn::Taken(
-            Arrived::whole(origin, message.body, acknowledgement).from_peer(peer),
+            Arrived::whole(origin, message.body, acknowledgement).observing_peer(peer),
         ))
     }
 }

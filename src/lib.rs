@@ -189,9 +189,9 @@ impl SecsGemTransport {
     /// # Errors
     /// A stream, function or wait in the query that is not a number, or a
     /// stream over the 127 its seven bits hold.
-    pub fn resolve(&self, target: &str) -> Result<(String, u8, u8, bool)> {
+    pub fn resolve<'a>(&self, target: &'a str) -> Result<(&'a str, u8, u8, bool)> {
         let Some(named) = Target::under(Self::SCHEMES, target) else {
-            return Ok((target.to_string(), 6, 11, self.wait));
+            return Ok((target, 6, 11, self.wait));
         };
         let (mut stream, mut function, mut wait) = (6u8, 11u8, self.wait);
         for (key, value) in named.query() {
@@ -210,7 +210,7 @@ impl SecsGemTransport {
                 _ => {}
             }
         }
-        Ok((named.authority().to_string(), stream, function, wait))
+        Ok((named.authority(), stream, function, wait))
     }
 }
 
@@ -262,8 +262,8 @@ impl Transport for SecsGemTransport {
         let bytes: &[u8] = &outgoing.gather()?;
         let (address, stream, function, wait) = self.resolve(target)?;
         let reply = self.hosts.exchange(
-            address.as_str(),
-            || Ok(Host(self.connect(&address)?)),
+            address,
+            || Ok(Host(self.connect(address)?)),
             |host| host.0.send_data(stream, function, wait, bytes),
         )?;
         let answered = reply
@@ -376,7 +376,7 @@ impl Accepting for SecsGemTransport {
         // See the Separate.req that follows, so the goodbye is read.
         connection.next_data()?;
         let origin = connection.origin(&message.header);
-        Ok(Taken::new(origin, message.body).from_peer(connection.peer()))
+        Ok(Taken::new(origin, message.body).observing_peer(connection.peer()))
     }
 }
 
@@ -650,12 +650,12 @@ mod tests {
             .resolve("secs-gem://tool:5000?stream=2&function=41&wait=1")
             .expect("resolved");
         assert_eq!(
-            (address.as_str(), stream, function, wait),
+            (address, stream, function, wait),
             ("tool:5000", 2, 41, true)
         );
         assert_eq!(
             node().resolve("tool:5000").expect("bare"),
-            ("tool:5000".into(), 6, 11, false)
+            ("tool:5000", 6, 11, false)
         );
         assert!(
             node()

@@ -70,25 +70,31 @@ fn encode_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
         Item::Ascii(text) => value(ASCII, text.as_bytes(), out),
         Item::Binary(bytes) => value(BINARY, bytes, out),
         Item::U1(bytes) => value(U1, bytes, out),
-        Item::Boolean(flags) => {
-            let bytes: Vec<u8> = flags.iter().map(|flag| u8::from(*flag)).collect();
-            value(BOOLEAN, &bytes, out)
-        }
-        Item::I1(v) => numbers(I1, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::I2(v) => numbers(I2, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::I4(v) => numbers(I4, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::I8(v) => numbers(I8, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::U2(v) => numbers(U2, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::U4(v) => numbers(U4, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::U8(v) => numbers(U8, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::F4(v) => numbers(F4, v.iter().flat_map(|n| n.to_be_bytes()), out),
-        Item::F8(v) => numbers(F8, v.iter().flat_map(|n| n.to_be_bytes()), out),
+        Item::Boolean(flags) => values(BOOLEAN, flags.iter().map(|flag| [u8::from(*flag)]), out),
+        Item::I1(v) => values(I1, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::I2(v) => values(I2, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::I4(v) => values(I4, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::I8(v) => values(I8, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::U2(v) => values(U2, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::U4(v) => values(U4, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::U8(v) => values(U8, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::F4(v) => values(F4, v.iter().map(|n| n.to_be_bytes()), out),
+        Item::F8(v) => values(F8, v.iter().map(|n| n.to_be_bytes()), out),
     }
 }
 
-fn numbers(format: u8, values: impl Iterator<Item = u8>, out: &mut Vec<u8>) -> Result<()> {
-    let bytes: Vec<u8> = values.collect();
-    value(format, &bytes, out)
+/// An item of `N`-byte values, each written straight into `out`.
+fn values<const N: usize>(
+    format: u8,
+    each: impl ExactSizeIterator<Item = [u8; N]>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    // Never past `usize`: the values are held in memory already.
+    let length = each.len().saturating_mul(N);
+    head(format, length, out)?;
+    out.reserve(length);
+    out.extend(each.flatten());
+    Ok(())
 }
 
 fn value(format: u8, bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {
