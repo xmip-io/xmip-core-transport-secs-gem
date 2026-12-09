@@ -316,6 +316,7 @@ pub enum Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_selected_pair_exchanges_data_linktests_and_separates() {
@@ -331,11 +332,7 @@ mod tests {
             assert_eq!((reply.header.stream, reply.header.function), (1, 2));
             assert_eq!(reply.body, b"MDLN");
             host.linktest().expect("linktest");
-            assert!(
-                host.send_data(6, 11, false, b"event")
-                    .expect("S6F11")
-                    .is_none()
-            );
+            assert_matches!(host.send_data(6, 11, false, b"event"), Ok(None), "S6F11");
             host.separate().expect("separate");
         });
         let mut equipment = Connection::accept(&listener, Some(secs(2))).expect("accept");
@@ -352,7 +349,7 @@ mod tests {
         equipment.reply(&primary, b"MDLN").expect("S1F2");
         let event = equipment.next_data().expect("S6F11").expect("one");
         assert_eq!(event.body, b"event");
-        assert!(equipment.next_data().expect("separate").is_none());
+        assert_matches!(equipment.next_data(), Ok(None), "separate");
         active.join().expect("thread");
     }
 

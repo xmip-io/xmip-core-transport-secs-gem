@@ -15,6 +15,9 @@ use codec::writer::ByteWriter;
 use net::{MAX_BODY, ceiling, read};
 use transport::error::{Result, TransportError, classify, protocol_error};
 
+/// The length before each message, four bytes big-endian.
+pub const PREFIX: usize = 4;
+
 /// The header, always.
 pub const HEADER_LEN: usize = 10;
 
@@ -175,14 +178,17 @@ pub struct Message {
 /// Where the header and `body` are more bytes than the four-byte length
 /// holds.
 pub fn encode(header: &Header, body: &[u8]) -> Result<Vec<u8>> {
-    let whole = HEADER_LEN + body.len();
-    let length = u32::try_from(whole).map_err(|_| {
-        TransportError::permanent(format!(
-            "{whole} bytes is over the {} an HSMS length holds",
-            u32::MAX
-        ))
-    })?;
-    let mut out = Vec::with_capacity(4 + whole);
+    let length = body
+        .len()
+        .checked_add(HEADER_LEN)
+        .and_then(|whole| u32::try_from(whole).ok())
+        .ok_or_else(|| {
+            TransportError::permanent(format!(
+                "a body of {} bytes is over what an HSMS length holds beside its header",
+                body.len()
+            ))
+        })?;
+    let mut out = Vec::with_capacity(body.len().saturating_add(PREFIX + HEADER_LEN));
     out.u32_be(length)
         .u16_be(header.session_id)
         .byte(header.stream | if header.wait { 0x80 } else { 0 })
@@ -214,12 +220,15 @@ pub fn write_message(writer: &mut impl Write, header: &Header, body: &[u8]) -> R
 /// A length shorter than the header or over `net::MAX_BODY`, a session type
 /// E37 does not define, or a connection that closes mid-message.
 pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>> {
-    let Some(length) = read::header::<4>(reader, "an HSMS length")? else {
+    let Some(length) = read::header::<PREFIX>(reader, "an HSMS length")? else {
         return Ok(None);
     };
-    // Past `usize` only where `usize` is narrower than the length, and
-    // refused there by the ceiling.
-    let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
+    let length = u32::from_be_bytes(length);
+    let length = usize::try_from(length).map_err(|wide| {
+        protocol_error(format!(
+            "an HSMS length of {length} is past what this machine holds: {wide}"
+        ))
+    })?;
     if length < HEADER_LEN {
         return Err(protocol_error("an HSMS message shorter than its header"));
     }
@@ -236,6 +245,7 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_data_message_and_a_control_message_round_trip() {
@@ -268,13 +278,13 @@ mod tests {
         };
         let mut wire = Vec::new();
         write_message(&mut wire, &select.header, &select.body).expect("write");
-        assert_eq!(&wire[..4], &[0, 0, 0, 10]);
-        assert_eq!(wire[9], 1, "select.req");
+        assert_eq!(wire.first_chunk(), Some(&[0, 0, 0, 10]));
+        assert_eq!(wire.get(9), Some(&1), "select.req");
         let back = read_message(&mut wire.as_slice())
             .expect("read")
             .expect("one");
         assert_eq!(back, select);
-        assert!(read_message(&mut &b""[..]).expect("closed").is_none());
+        assert_matches!(read_message(&mut &b""[..]), Ok(None), "closed");
         for stype in [SType::Data, SType::LinktestRsp, SType::SeparateReq] {
             assert_eq!(SType::try_from(u8::from(stype)).expect("byte"), stype);
         }
@@ -282,18 +292,21 @@ mod tests {
 
     #[test]
     fn what_is_not_hsms_is_refused() {
-        assert!(
-            read_message(&mut &[0u8, 0, 0, 4, 1, 2, 3, 4][..]).is_err(),
+        assert_matches!(
+            read_message(&mut &[0u8, 0, 0, 4, 1, 2, 3, 4][..]),
+            Err(_),
             "short"
         );
         let over = read_message(&mut &[4u8, 0, 0, 1][..]).expect_err("over 64 MiB");
         assert!(over.message.contains("Xmip reads in one message"), "{over}");
-        assert!(read_message(&mut &[0u8, 0, 0, 10, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0][..]).is_err());
-        assert!(
-            read_message(&mut &[0u8, 0, 0, 10, 0, 1][..]).is_err(),
+        let undefined = [0u8, 0, 0, 10, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0];
+        assert_matches!(read_message(&mut &undefined[..]), Err(_), "session type 8");
+        assert_matches!(
+            read_message(&mut &[0u8, 0, 0, 10, 0, 1][..]),
+            Err(_),
             "cut off"
         );
-        assert!(SType::try_from(8).is_err());
+        assert_matches!(SType::try_from(8), Err(_));
         assert!(!read_message(&mut &[0u8, 0][..]).expect_err("cut").retryable);
         let last = Header::data(1, 1, 255, true, 1);
         assert!(!last.reply().expect_err("no function above").retryable);

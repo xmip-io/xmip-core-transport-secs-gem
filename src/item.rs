@@ -104,16 +104,12 @@ fn head(format: u8, length: usize, out: &mut Vec<u8>) -> Result<()> {
             "an item of {length} is over the {MOST} its three length bytes hold"
         )));
     };
-    let bytes = length.to_be_bytes();
-    let count: u8 = if length > 0xFFFF {
-        3
-    } else if length > 0xFF {
-        2
-    } else {
-        1
-    };
-    out.push((format << 2) | count);
-    out.extend_from_slice(&bytes[4 - usize::from(count)..]);
+    let code = format << 2;
+    match length.to_be_bytes() {
+        [_, 0, 0, low] => out.extend_from_slice(&[code | 1, low]),
+        [_, 0, middle, low] => out.extend_from_slice(&[code | 2, middle, low]),
+        [_, high, middle, low] => out.extend_from_slice(&[code | 3, high, middle, low]),
+    }
     Ok(())
 }
 
@@ -135,27 +131,33 @@ fn decode_at(cursor: &mut Cursor<'_>, depth: usize) -> Result<Item> {
     codec::depth::within(depth, "a SECS-II item")?;
     let format_byte = cursor
         .byte()
-        .map_err(|_| protocol_error("an item cut off at its format byte"))?;
-    let count = usize::from(format_byte & 0b11);
-    if count == 0 {
-        return Err(protocol_error("a format byte with no length bytes"));
-    }
-    let length = cursor
-        .take(count)
-        .map_err(|_| protocol_error("an item cut off in its length"))?
-        .iter()
-        .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
+        .map_err(|cut| protocol_error(format!("an item cut off at its format byte: {cut}")))?;
+    let length = match *cursor
+        .take(usize::from(format_byte & 0b11))
+        .map_err(|cut| protocol_error(format!("an item cut off in its length: {cut}")))?
+    {
+        [low] => u32::from(low),
+        [middle, low] => u32::from(u16::from_be_bytes([middle, low])),
+        [high, middle, low] => u32::from_be_bytes([0, high, middle, low]),
+        _ => return Err(protocol_error("a format byte with no length bytes")),
+    };
+    let length = usize::try_from(length).map_err(|wide| {
+        protocol_error(format!(
+            "an item of {length} is past what this machine holds: {wide}"
+        ))
+    })?;
     let format = format_byte >> 2;
     if format == LIST {
         let mut items = Vec::with_capacity(length.min(1024));
         for _ in 0..length {
-            items.push(decode_at(cursor, depth + 1)?);
+            // Past `usize` never: the depth was refused past 64 above.
+            items.push(decode_at(cursor, depth.saturating_add(1))?);
         }
         return Ok(Item::List(items));
     }
     let data = cursor
         .take(length)
-        .map_err(|_| protocol_error("an item longer than what follows"))?;
+        .map_err(|cut| protocol_error(format!("an item longer than what follows: {cut}")))?;
     let item = match format {
         ASCII => Item::Ascii(String::from_utf8_lossy(data).into_owned()),
         BINARY => Item::Binary(data.to_vec()),
@@ -180,19 +182,20 @@ fn decode_at(cursor: &mut Cursor<'_>, depth: usize) -> Result<Item> {
 }
 
 /// `data` as whole `N`-byte values.
-fn split<const N: usize>(data: &[u8]) -> Result<impl Iterator<Item = [u8; N]> + '_> {
-    if !data.len().is_multiple_of(N) {
+fn split<const N: usize>(data: &[u8]) -> Result<impl Iterator<Item = [u8; N]>> {
+    let (values, []) = data.as_chunks::<N>() else {
         return Err(protocol_error(format!(
             "a numeric item of {} bytes where each value is {N}",
             data.len()
         )));
-    }
-    Ok(data.as_chunks::<N>().0.iter().copied())
+    };
+    Ok(values.iter().copied())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn every_format_round_trips() {
@@ -216,15 +219,22 @@ mod tests {
             ])]),
         ]);
         let bytes = encode(&body).expect("encoded");
-        assert_eq!(&bytes[..2], &[1, 2], "a list of two");
-        assert_eq!(&bytes[2..8], &[0o54 << 2 | 1, 4, 0, 0, 0, 1], "U4 1");
+        assert_eq!(bytes.first_chunk(), Some(&[1, 2]), "a list of two");
+        assert_eq!(
+            bytes.get(2..8),
+            Some(&[0o54 << 2 | 1, 4, 0, 0, 0, 1][..]),
+            "U4 1"
+        );
         assert_eq!(decode(&bytes).expect("decode"), body);
         let long = Item::Binary(vec![7u8; 70_000]);
         let bytes = encode(&long).expect("encoded");
-        assert_eq!(&bytes[..4], &[0o10 << 2 | 3, 0x01, 0x11, 0x70]);
+        assert_eq!(
+            bytes.first_chunk(),
+            Some(&[0o10 << 2 | 3, 0x01, 0x11, 0x70])
+        );
         assert_eq!(decode(&bytes).expect("three length bytes"), long);
         let mid = encode(&Item::Ascii("x".repeat(300))).expect("encoded");
-        assert_eq!(&mid[..3], &[0o20 << 2 | 2, 0x01, 0x2C]);
+        assert_eq!(mid.first_chunk(), Some(&[0o20 << 2 | 2, 0x01, 0x2C]));
     }
 
     #[test]
@@ -232,7 +242,7 @@ mod tests {
         // Until 2026-12-09 its length was masked to three bytes: one of
         // 16 MiB was written with a length of 0 and its bytes after it.
         let full = usize::try_from(MOST).expect("three bytes fit");
-        assert!(encode(&Item::Binary(vec![0; full])).is_ok());
+        assert_matches!(encode(&Item::Binary(vec![0; full])), Ok(_));
         let refused = encode(&Item::Binary(vec![0; full + 1])).expect_err("over");
         assert!(!refused.retryable);
         assert!(refused.message.contains("three length bytes"), "{refused}");
@@ -240,17 +250,18 @@ mod tests {
 
     #[test]
     fn what_is_not_secs_ii_is_refused() {
-        assert!(decode(&[]).is_err(), "empty");
-        assert!(decode(&[0o20 << 2]).is_err(), "no length bytes");
-        assert!(decode(&[0o20 << 2 | 2, 1]).is_err(), "cut in length");
-        assert!(decode(&[0o20 << 2 | 1, 5, b'a']).is_err(), "short");
-        assert!(
-            decode(&[0o52 << 2 | 1, 3, 0, 0, 0]).is_err(),
+        assert_matches!(decode(&[]), Err(_), "empty");
+        assert_matches!(decode(&[0o20 << 2]), Err(_), "no length bytes");
+        assert_matches!(decode(&[0o20 << 2 | 2, 1]), Err(_), "cut in length");
+        assert_matches!(decode(&[0o20 << 2 | 1, 5, b'a']), Err(_), "short");
+        assert_matches!(
+            decode(&[0o52 << 2 | 1, 3, 0, 0, 0]),
+            Err(_),
             "U2 of 3 bytes"
         );
-        assert!(decode(&[0o77 << 2 | 1, 0]).is_err(), "no such format");
-        assert!(decode(&[1, 1]).is_err(), "a list of one, empty");
-        assert!(decode(&[0o51 << 2 | 1, 1, 9, 9]).is_err(), "left over");
+        assert_matches!(decode(&[0o77 << 2 | 1, 0]), Err(_), "no such format");
+        assert_matches!(decode(&[1, 1]), Err(_), "a list of one, empty");
+        assert_matches!(decode(&[0o51 << 2 | 1, 1, 9, 9]), Err(_), "left over");
     }
 
     #[test]
