@@ -6,7 +6,7 @@ SECS/GEM transport (SEMI Equipment Communications Standard and Generic Equipment
 
 A selected HSMS session is meant to persist, and both ends keep it. A Send Location connects and selects once per equipment (`transport::Pool`), sends message after message on the session, and separates when the session is let go. A Receive Location keeps its listener, bound as its transport is opened (`Configured::listening`), and its equipment's sessions beside it (`transport::serving::Serving`, `src/peer.rs`): the select the first turn on each, a linktest one of its own, and every data message one receive's turn, from whichever equipment sends first.
 
-A target is `secs-gem://host:5000?stream=6&function=11&wait=1`, S6F11 without a query, or a bare `host:port`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), its query decoded there. The origin URI carries what the header knew: `secs-gem://peer?session=1&stream=6&function=11`. `item` reads and writes the SECS-II bodies.
+A target is `secs-gem://host:5000?stream=6&function=11&wait=1`, S6F11 without a query, or a bare `host:port`; a stream over 127, more than its seven bits hold, is refused. It is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), its query decoded there. The origin URI carries what the header knew: `secs-gem://peer?session=1&stream=6&function=11`. `item` reads and writes the SECS-II bodies.
 
 ## Acknowledgement
 

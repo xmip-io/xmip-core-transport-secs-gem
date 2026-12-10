@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+// A wire parser: what an equipment sends is counted and indexed checked.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as SECS-II messages over HSMS. One data message is
 //! one Stream: the stream and function that address it travel in the
@@ -85,7 +90,7 @@ use transport::serving::Serving;
 #[cfg(feature = "default")]
 use transport::socket;
 #[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Transport};
+use transport::{Arrived, Configured, Directions, Transport, configured::Keeping};
 #[cfg(feature = "default")]
 use transport::{Pool, Pooled, Taken};
 #[cfg(feature = "default")]
@@ -109,7 +114,7 @@ pub const AT_MOST_ONCE: &str = "a SECS-II message without the wait bit expects n
                                 equipment is never told how the receive cycle ended";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SecsGemTransport {
     bind: String,
     session_id: u16,
@@ -185,24 +190,30 @@ impl SecsGemTransport {
     /// or `host:port` for S6F11.
     ///
     /// # Errors
-    /// A stream, function or wait in the query that is not a number.
-    pub fn resolve(&self, target: &str) -> Result<(String, u8, u8, bool)> {
+    /// A stream, function or wait in the query that is not a number, or a
+    /// stream over the 127 its seven bits hold.
+    pub fn resolve<'a>(&self, target: &'a str) -> Result<(&'a str, u8, u8, bool)> {
         let Some(named) = Target::under(Self::SCHEMES, target) else {
-            return Ok((target.to_string(), 6, 11, self.wait));
+            return Ok((target, 6, 11, self.wait));
         };
         let (mut stream, mut function, mut wait) = (6u8, 11u8, self.wait);
         for (key, value) in named.query() {
-            let number: u8 = value
-                .parse()
-                .map_err(|_| protocol_error(format!("{key}={value:?} is not a number")))?;
+            let number: u8 = value.parse().map_err(|refused| {
+                protocol_error(format!("{key}={value:?} is not a number: {refused}"))
+            })?;
             match key.as_str() {
+                "stream" if number > 0x7F => {
+                    return Err(protocol_error(format!(
+                        "stream={number} is over the 127 a stream's seven bits hold"
+                    )));
+                }
                 "stream" => stream = number,
                 "function" => function = number,
                 "wait" => wait = number != 0,
                 _ => {}
             }
         }
-        Ok((named.authority().to_string(), stream, function, wait))
+        Ok((named.authority(), stream, function, wait))
     }
 }
 
@@ -254,20 +265,20 @@ impl Transport for SecsGemTransport {
         let bytes: &[u8] = &outgoing.gather()?;
         let (address, stream, function, wait) = self.resolve(target)?;
         let reply = self.hosts.exchange(
-            address.as_str(),
-            || Ok(Host(self.connect(&address)?)),
+            address,
+            || Ok(Host(self.connect(address)?)),
             |host| host.0.send_data(stream, function, wait, bytes),
         )?;
-        match reply {
-            Some(reply) if reply.header.function == 0 => Err(TransportError::retryable(format!(
+        let answered = reply
+            .as_ref()
+            .map(|reply| (reply.header.function, reply.body.as_slice()));
+        match answered {
+            Some((0, _)) => Err(TransportError::retryable(format!(
                 "the equipment aborted S{stream}F{function} with S{stream}F0"
             ))),
-            Some(reply) if matches!(reply.body[..], [0x21, 0x01, code] if code != 0) => {
-                Err(TransportError::permanent(format!(
-                    "the equipment did not accept S{stream}F{function}: code {}",
-                    reply.body[2]
-                )))
-            }
+            Some((_, &[0x21, 0x01, code @ 1..=u8::MAX])) => Err(TransportError::permanent(
+                format!("the equipment did not accept S{stream}F{function}: code {code}"),
+            )),
             _ => Ok(()),
         }
     }
@@ -287,10 +298,18 @@ impl Pooled for Host {
     }
 }
 
+/// The session's own end, not a guard: nothing dismisses it, and a pooled
+/// session is separated whenever it is let go.
 #[cfg(feature = "default")]
 impl Drop for Host {
     fn drop(&mut self) {
-        drop(self.0.separating());
+        // A destructor neither blocks nor fails. Separate.req goes only
+        // where the socket takes it at once, and nothing waits on it: a
+        // session whose equipment is gone, or reads nothing, ends with its
+        // connection's close as well.
+        if self.0.socket().set_nonblocking(true).is_ok() {
+            drop(self.0.separating());
+        }
     }
 }
 
@@ -306,8 +325,9 @@ impl Configured for SecsGemTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let mut transport = Self::new(address);
         if let Some(session) = settings.optional_integer("session") {
-            let session = u16::try_from(session)
-                .map_err(|_| protocol_error("the session id is out of range"))?;
+            let session = u16::try_from(session).map_err(|wide| {
+                protocol_error(format!("the session id {session} is out of range: {wide}"))
+            })?;
             transport = transport.with_session(session);
         }
         if settings.optional_boolean("wait") == Some(true) {
@@ -316,23 +336,14 @@ impl Configured for SecsGemTransport {
         Ok(transport)
     }
 
-    /// Each active side's turn on a Receive Location taking at most `turn`.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.receiving = self.receiving.turning_within(turn);
-        self
-    }
-
-    /// Each callers turn on a Receive Location counted on clock.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
-        self.receiving = self.receiving.timed_by(clock);
-        self
-    }
-
     /// The listener every receive takes from, bound where a Receive
-    /// Location listens, passive, for the active entity.
-    fn listening(&self) -> Result<Option<&str>> {
-        self.receiving.bound(|| self.bind()).map(Some)
-    }
+    /// Location listens, passive, for the active entity, and each active
+    /// side's turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.receiving,
+        kept_mut: |me| &mut me.receiving,
+        bind: Self::bind,
+    });
 }
 
 #[cfg(feature = "default")]
@@ -359,7 +370,7 @@ impl Accepting for SecsGemTransport {
         // See the Separate.req that follows, so the goodbye is read.
         connection.next_data()?;
         let origin = connection.origin(&message.header);
-        Ok(Taken::new(origin, message.body).from_peer(connection.peer()))
+        Ok(Taken::new(origin, message.body).observing_peer(connection.peer()))
     }
 }
 
@@ -384,6 +395,7 @@ impl Loopback for SecsGemTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use transport::payload::edge_payloads;
 
     fn node() -> SecsGemTransport {
@@ -445,9 +457,9 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let transport = SecsGemTransport::loopback();
-        assert!(transport.ceiling().is_none());
+        assert_matches!(transport.ceiling(), None);
         for (name, bytes) in edge_payloads() {
-            assert!(transport.refuses(&bytes).is_none(), "{name}");
+            assert_matches!(transport.refuses(&bytes), None, "{name}");
             let arrived = transport
                 .round(&bytes)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -462,7 +474,8 @@ mod tests {
         let body = item::encode(&Item::List(vec![
             Item::U4(vec![1]),
             Item::Ascii("A".into()),
-        ]));
+        ]))
+        .expect("encoded");
         let sent = body.clone();
         let host = std::thread::spawn(move || {
             node().with_session(3).send(&address, &sent)?;
@@ -484,7 +497,7 @@ mod tests {
                 .origin(&event.header)
                 .ends_with("?session=3&stream=6&function=11")
         );
-        assert!(connection.next_data().expect("separate").is_none());
+        assert_matches!(connection.next_data(), Ok(None), "separate");
         let mut connection = equipment.accept_one(&listener).expect("second");
         let establish = connection.next_data().expect("S1F13").expect("one");
         assert!(establish.header.wait);
@@ -493,7 +506,7 @@ mod tests {
             (1, 13)
         );
         connection.reply(&establish, &[0x01, 0x00]).expect("S1F14");
-        assert!(connection.next_data().expect("separate").is_none());
+        assert_matches!(connection.next_data(), Ok(None), "separate");
         host.join().expect("thread").expect("sending");
     }
 
@@ -521,20 +534,22 @@ mod tests {
         equipment.send_data(5, 1, false, b"alarm").expect("second");
         equipment.separate().expect("separate");
         let arrived = receiver.join().expect("thread").expect("receiving");
-        assert_eq!(arrived.len(), 2);
-        assert!(!arrived[0].defers(), "no wait bit: at-most-once");
-        let arrived: Vec<Taken> = arrived
-            .into_iter()
-            .map(|one| one.taken().expect("taken"))
-            .collect();
-        assert_eq!(arrived[0].bytes, b"first");
+        let Ok([first, second]) = <[Arrived; 2]>::try_from(arrived) else {
+            panic!("two arrivals");
+        };
+        assert!(!first.defers(), "no wait bit: at-most-once");
+        let (first, second) = (
+            first.taken().expect("taken"),
+            second.taken().expect("taken"),
+        );
+        assert_eq!(first.bytes, b"first");
         assert!(
-            arrived[0]
+            first
                 .origin_uri
                 .ends_with("?session=7&stream=6&function=11")
         );
         assert!(
-            arrived[1]
+            second
                 .origin_uri
                 .ends_with("?session=7&stream=5&function=1")
         );
@@ -553,11 +568,11 @@ mod tests {
             (sent, host.hosts.opened())
         });
         // Refused: S6F12 <B 1>, not accepted, and the send fails for good.
-        let mut arrived = receiver.receive().expect("the first");
-        assert_eq!(arrived.len(), 1);
-        assert!(arrived[0].defers(), "the wait bit waits for the verdict");
-        arrived
-            .remove(0)
+        let Ok([first]) = <[Arrived; 1]>::try_from(receiver.receive().expect("the first")) else {
+            panic!("one arrival");
+        };
+        assert!(first.defers(), "the wait bit waits for the verdict");
+        first
             .refused(transport::Refusal::Unacceptable)
             .expect("not accepted");
         // Failed: the equipment's host is answered S6F0 and sends again.
@@ -629,12 +644,12 @@ mod tests {
             .resolve("secs-gem://tool:5000?stream=2&function=41&wait=1")
             .expect("resolved");
         assert_eq!(
-            (address.as_str(), stream, function, wait),
+            (address, stream, function, wait),
             ("tool:5000", 2, 41, true)
         );
         assert_eq!(
             node().resolve("tool:5000").expect("bare"),
-            ("tool:5000".into(), 6, 11, false)
+            ("tool:5000", 6, 11, false)
         );
         assert!(
             node()
@@ -643,13 +658,14 @@ mod tests {
                 .expect("w")
                 .3
         );
-        assert!(node().resolve("secs-gem://tool?stream=x").is_err());
+        assert_matches!(node().resolve("secs-gem://tool?stream=x"), Err(_));
+        assert_matches!(node().resolve("secs-gem://tool?stream=128"), Err(_));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address").to_string();
         let far_end = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut select = [0u8; 14];
-            let _ = std::io::Read::read(&mut stream, &mut select);
+            let mut select = [0u8; hsms::PREFIX + hsms::HEADER_LEN];
+            std::io::Read::read_exact(&mut stream, &mut select).expect("the select");
             std::io::Write::write_all(&mut stream, b"220 mail.example ESMTP\r\n").expect("w");
             std::thread::sleep(Duration::from_millis(200));
         });

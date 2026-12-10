@@ -19,10 +19,12 @@ use transport::error::Result;
 use transport::serving::{Open, Turn};
 use transport::{Acknowledgement, Arrived, Verdict};
 
-use crate::connection::{Connection, Step, abort_of, reply_to};
-use crate::{ACCEPTED, AT_MOST_ONCE, NOT_ACCEPTED, hsms};
+use crate::connection::{Connection, Step};
+use crate::hsms::{self, Header};
+use crate::{ACCEPTED, AT_MOST_ONCE, NOT_ACCEPTED};
 
 /// One active side's session, selected on its first turn.
+#[derive(Debug)]
 pub struct Peer {
     connection: Connection,
     selected: bool,
@@ -72,12 +74,12 @@ impl Peer {
             // active side sends the primary again.
             let answer = Answer::held(self.connection.socket())?.busy(&self.busy);
             Acknowledgement::deferred(move |verdict| {
-                let reply = match verdict {
-                    Verdict::Accepted => reply_to(header, &ACCEPTED),
-                    Verdict::Refused(_) => reply_to(header, &NOT_ACCEPTED),
-                    Verdict::Failed => abort_of(header),
+                let (reply, body): (Header, &[u8]) = match verdict {
+                    Verdict::Accepted => (header.reply()?, &ACCEPTED),
+                    Verdict::Refused(_) => (header.reply()?, &NOT_ACCEPTED),
+                    Verdict::Failed => (header.abort(), &[]),
                 };
-                answer.with(|stream| hsms::write_message(stream, &reply))
+                answer.with(|stream| hsms::write_message(stream, &reply, body))
             })
         } else {
             Acknowledgement::at_most_once(AT_MOST_ONCE)
@@ -85,7 +87,7 @@ impl Peer {
         let peer = self.connection.peer();
         let origin = self.connection.origin(&header);
         Ok(Turn::Taken(
-            Arrived::whole(origin, message.body, acknowledgement).from_peer(peer),
+            Arrived::whole(origin, message.body, acknowledgement).observing_peer(peer),
         ))
     }
 }

@@ -20,6 +20,7 @@ use crate::hsms::{self, Header, Message, SType};
 
 /// A selected HSMS connection, either side: read within each turn where a
 /// Receive Location serves it, as its socket says where none does.
+#[derive(Debug)]
 pub struct Connection {
     reader: BufReader<Within>,
     writer: TcpStream,
@@ -41,7 +42,7 @@ impl Connection {
             .map_err(|e| transport::error::classify("reading the peer address", &e))?;
         let mut connection = Self::over(Within::new(stream), peer, session_id)?;
         let system = connection.system();
-        connection.write(&control(session_id, SType::SelectReq, 0, system))?;
+        connection.control(session_id, SType::SelectReq, 0, system)?;
         match connection.read()? {
             Some(message) if message.header.stype == SType::SelectRsp => {
                 if message.header.function != 0 {
@@ -90,12 +91,7 @@ impl Connection {
             Some(message) if message.header.stype == SType::SelectReq => {
                 let header = message.header;
                 self.session_id = header.session_id;
-                self.write(&control(
-                    header.session_id,
-                    SType::SelectRsp,
-                    0,
-                    header.system,
-                ))?;
+                self.control(header.session_id, SType::SelectRsp, 0, header.system)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -170,10 +166,10 @@ impl Connection {
         body: &[u8],
     ) -> Result<Option<Message>> {
         let system = self.system();
-        self.write(&Message {
-            header: Header::data(self.session_id, stream, function, wait, system),
-            body: body.to_vec(),
-        })?;
+        self.write(
+            &Header::data(self.session_id, stream, function, wait, system),
+            body,
+        )?;
         if !wait {
             return Ok(None);
         }
@@ -186,20 +182,22 @@ impl Connection {
         }
     }
 
-    /// Answer `primary` with `body` under the next function up.
+    /// Answer `primary` with `body` under the next function up
+    /// ([`Header::reply`]).
     ///
     /// # Errors
-    /// Where the peer went away.
+    /// Where `primary` is function 255, which has no function above it, or
+    /// the peer went away.
     pub fn reply(&mut self, primary: &Message, body: &[u8]) -> Result<()> {
-        self.write(&reply_to(primary.header, body))
+        self.write(&primary.header.reply()?, body)
     }
 
-    /// Abort the transaction `primary` opened ([`abort_of`]).
+    /// Abort the transaction `primary` opened ([`Header::abort`]).
     ///
     /// # Errors
     /// Where the peer went away.
     pub fn abort(&mut self, primary: Header) -> Result<()> {
-        self.write(&abort_of(primary))
+        self.write(&primary.abort(), &[])
     }
 
     /// The next data message, or `None` when the peer separated, deselected
@@ -229,16 +227,16 @@ impl Connection {
             return Ok(Step::Ended);
         };
         let header = message.header;
-        let answer = |stype, status| control(header.session_id, stype, status, header.system);
+        let (session_id, system) = (header.session_id, header.system);
         match header.stype {
             SType::Data => return Ok(Step::Data(message)),
-            SType::LinktestReq => self.write(&answer(SType::LinktestRsp, 0))?,
+            SType::LinktestReq => self.control(session_id, SType::LinktestRsp, 0, system)?,
             SType::DeselectReq => {
-                self.write(&answer(SType::DeselectRsp, 0))?;
+                self.control(session_id, SType::DeselectRsp, 0, system)?;
                 return Ok(Step::Ended);
             }
             SType::SeparateReq => return Ok(Step::Ended),
-            SType::SelectReq => self.write(&answer(SType::SelectRsp, 1))?,
+            SType::SelectReq => self.control(session_id, SType::SelectRsp, 1, system)?,
             SType::LinktestRsp | SType::SelectRsp | SType::DeselectRsp | SType::RejectReq => {}
         }
         Ok(Step::Answered)
@@ -250,18 +248,13 @@ impl Connection {
     /// Where the peer did not answer Linktest.req before the timeout.
     pub fn linktest(&mut self) -> Result<()> {
         let system = self.system();
-        self.write(&control(self.session_id, SType::LinktestReq, 0, system))?;
+        self.control(self.session_id, SType::LinktestReq, 0, system)?;
         loop {
             match self.read()? {
                 Some(message) if message.header.stype == SType::LinktestRsp => return Ok(()),
                 Some(message) if message.header.stype == SType::LinktestReq => {
                     let header = message.header;
-                    self.write(&control(
-                        header.session_id,
-                        SType::LinktestRsp,
-                        0,
-                        header.system,
-                    ))?;
+                    self.control(header.session_id, SType::LinktestRsp, 0, header.system)?;
                 }
                 Some(_) => {}
                 None => return Err(protocol_error("the peer closed during a linktest")),
@@ -284,16 +277,24 @@ impl Connection {
     /// Where the peer had already gone.
     pub fn separating(&mut self) -> Result<()> {
         let system = self.system();
-        self.write(&control(self.session_id, SType::SeparateReq, 0, system))
+        self.control(self.session_id, SType::SeparateReq, 0, system)
     }
 
+    /// The next system bytes this side opens a transaction under: a counter
+    /// that wraps, as E37 lets it, since only the open transactions must
+    /// differ.
     fn system(&mut self) -> u32 {
         self.next_system = self.next_system.wrapping_add(1);
         self.next_system
     }
 
-    fn write(&mut self, message: &Message) -> Result<()> {
-        hsms::write_message(&mut self.writer, message)
+    /// A control message, header only, with `status` in byte 3.
+    fn control(&mut self, session_id: u16, stype: SType, status: u8, system: u32) -> Result<()> {
+        self.write(&Header::control(session_id, stype, status, system), &[])
+    }
+
+    fn write(&mut self, header: &Header, body: &[u8]) -> Result<()> {
+        hsms::write_message(&mut self.writer, header, body)
     }
 
     fn read(&mut self) -> Result<Option<Message>> {
@@ -312,40 +313,10 @@ pub enum Step {
     Ended,
 }
 
-/// The reply to `primary` with `body`, under the next function up.
-#[must_use]
-pub fn reply_to(primary: Header, body: &[u8]) -> Message {
-    Message {
-        header: primary.reply(),
-        body: body.to_vec(),
-    }
-}
-
-/// The abort of the transaction `primary` opened: `SxF0`, header only, the
-/// same system bytes — SEMI E5's answer from a receiver that will not
-/// complete it.
-#[must_use]
-pub const fn abort_of(primary: Header) -> Message {
-    Message {
-        header: Header {
-            wait: false,
-            function: 0,
-            ..primary
-        },
-        body: Vec::new(),
-    }
-}
-
-fn control(session_id: u16, stype: SType, status: u8, system: u32) -> Message {
-    Message {
-        header: Header::control(session_id, stype, status, system),
-        body: Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_selected_pair_exchanges_data_linktests_and_separates() {
@@ -361,11 +332,7 @@ mod tests {
             assert_eq!((reply.header.stream, reply.header.function), (1, 2));
             assert_eq!(reply.body, b"MDLN");
             host.linktest().expect("linktest");
-            assert!(
-                host.send_data(6, 11, false, b"event")
-                    .expect("S6F11")
-                    .is_none()
-            );
+            assert_matches!(host.send_data(6, 11, false, b"event"), Ok(None), "S6F11");
             host.separate().expect("separate");
         });
         let mut equipment = Connection::accept(&listener, Some(secs(2))).expect("accept");
@@ -382,7 +349,7 @@ mod tests {
         equipment.reply(&primary, b"MDLN").expect("S1F2");
         let event = equipment.next_data().expect("S6F11").expect("one");
         assert_eq!(event.body, b"event");
-        assert!(equipment.next_data().expect("separate").is_none());
+        assert_matches!(equipment.next_data(), Ok(None), "separate");
         active.join().expect("thread");
     }
 
@@ -392,16 +359,11 @@ mod tests {
         let address = listener.local_addr().expect("address").to_string();
         let caller = std::thread::spawn(move || {
             let mut stream = TcpStream::connect(address).expect("connect");
-            let data = Message {
-                header: Header::data(1, 1, 1, false, 1),
-                body: Vec::new(),
-            };
-            hsms::write_message(&mut stream, &data).expect("data first");
+            let data = Header::data(1, 1, 1, false, 1);
+            hsms::write_message(&mut stream, &data, &[]).expect("data first");
             std::thread::sleep(Duration::from_millis(100));
         });
-        let error = Connection::accept(&listener, Some(secs(2)))
-            .err()
-            .expect("refused");
+        let error = Connection::accept(&listener, Some(secs(2))).expect_err("refused");
         assert!(!error.retryable);
         caller.join().expect("thread");
     }
